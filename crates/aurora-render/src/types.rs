@@ -1419,6 +1419,11 @@ pub struct RenderSettings {
     pub aa: AntiAliasing,
     /// With FSR: RCAS's strength (0..1), none without RCAS.
     pub fsr_sharpness: Option<f32>,
+    /// EXPERIMENTAL (exp/dlss): with FSR chosen, NVIDIA DLSS Super
+    /// Resolution draws the world at the display size in FSR's place, in the
+    /// same quality mode (dlss.rs). Only in a build with the `dlss` feature
+    /// and on a card and driver that have it; FSR otherwise.
+    pub dlss: bool,
     pub tonemapper: Tonemapper,
     /// "HDR and Emissive" (RenderDisableVintageMode, which drives
     /// RenderHDREnabled and RenderEnableEmissiveBuffer). Off, the Legacy
@@ -1501,6 +1506,7 @@ impl Default for RenderSettings {
             // for, not the viewer's default (SMAA, in its own settings)
             aa: AntiAliasing::Msaa(4),
             fsr_sharpness: Some(0.8),
+            dlss: false,
             tonemapper: Tonemapper::KhronosNeutral,
             hdr: true,
             shadow_resolution: 2048,

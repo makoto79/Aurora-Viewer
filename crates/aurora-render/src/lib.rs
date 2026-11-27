@@ -39,6 +39,9 @@ pub use fit_clip::FitClipParams;
 mod fog;
 pub mod frame_priority;
 mod fsr;
+// EXPERIMENTAL (exp/dlss): NVIDIA DLSS in FSR's place
+#[cfg(all(feature = "dlss", not(target_os = "macos")))]
+mod dlss;
 pub mod gi;
 pub mod gpu_alloc;
 pub mod gpu_cull;
