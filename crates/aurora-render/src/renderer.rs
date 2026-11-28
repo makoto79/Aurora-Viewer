@@ -2390,6 +2390,10 @@ pub(crate) struct Backend {
     /// DLSS is asked (outer none: not tried yet; inner none: no DLSS).
     #[cfg(all(feature = "dlss", not(target_os = "macos")))]
     dlss_sdk: Option<Option<std::sync::Arc<std::sync::Mutex<dlss_wgpu::DlssSdk>>>>,
+    /// EXPERIMENTAL (exp/dlss): NGX refused a frame; FSR takes DLSS's
+    /// place for the rest of the session instead of a black image.
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    dlss_refused: bool,
     /// This frame's TAA jitter in pixels, y down: where it moved the image.
     taa_jitter: glam::Vec2,
     prev_view_proj: Option<Mat4>,
@@ -5234,6 +5238,8 @@ impl Backend {
             taa: None,
             #[cfg(all(feature = "dlss", not(target_os = "macos")))]
             dlss_sdk: None,
+            #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+            dlss_refused: false,
             taa_jitter: glam::Vec2::ZERO,
             prev_view_proj: None,
             prev_motion_view: None,
@@ -7737,7 +7743,10 @@ impl Backend {
     /// and NGX is not known to refuse it (not tried yet counts as yes).
     #[cfg(all(feature = "dlss", not(target_os = "macos")))]
     fn dlss_size(&self) -> bool {
-        crate::dlss::wanted(self.settings.dlss) && !matches!(self.dlss_sdk, Some(None))
+        crate::dlss::wanted(self.settings.dlss)
+            && !matches!(self.dlss_sdk, Some(None))
+            && !self.dlss_refused
+            && self.snapshot_window.is_none()
     }
 
     fn fsr_upscale(&self) -> Option<f32> {
@@ -8502,10 +8511,14 @@ impl Backend {
             self.scene_size()
         };
         // EXPERIMENTAL (exp/dlss): DLSS in FSR's place when asked and NGX
-        // has it; FSR when it refuses
+        // has it; FSR when it refuses. A photo (drawn once at its own size)
+        // keeps FSR, as before DLSS: one still frame gains nothing from a
+        // temporal upscaler, and NGX would make a feature for each photo.
         #[cfg(all(feature = "dlss", not(target_os = "macos")))]
         let dlss = match (&self.dlss_sdk, self.settings.aa) {
-            (Some(Some(sdk)), AntiAliasing::Fsr(quality)) if with_fsr && crate::dlss::wanted(self.settings.dlss) => {
+            (Some(Some(sdk)), AntiAliasing::Fsr(quality))
+                if with_fsr && crate::dlss::wanted(self.settings.dlss) && !self.dlss_refused && self.snapshot_window.is_none() =>
+            {
                 match crate::dlss::Dlss::new(
                     device,
                     &self.queue,
@@ -9370,6 +9383,11 @@ impl Backend {
     }
 
     fn render_frame(&mut self, packet: FramePacket) -> FrameResult {
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        if self.dlss_refused && self.taa.as_ref().is_some_and(Taa::dlss_on) {
+            log::warn!("DLSS: turned off for this session after a refused frame, FSR in its place");
+            self.rebuild_targets();
+        }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if self.xr_world.is_none() && !self.vr.wanted() && self.vr.state() == crate::VrState::Stopping {
             self.vr.finish(false);
@@ -13696,6 +13714,8 @@ impl Backend {
                     motion_on: taa_motion_now(),
                 },
             );
+            // (the next frame starts with FSR, render_frame)
+            self.dlss_refused |= dlss_cmd.is_none();
             dlss.encode_after(&mut encoder);
             taa.reset = false;
         }
