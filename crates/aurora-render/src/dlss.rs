@@ -158,6 +158,24 @@ pub(crate) fn sdk(device: &wgpu::Device) -> Option<Arc<Mutex<DlssSdk>>> {
     }
 }
 
+/// The world's size for DLSS in FSR's `quality` mode: the display times
+/// DLSS's scale for the mode, rounded to the nearest pixel, as
+/// NGX_DLSS_GET_OPTIMAL_SETTINGS gives it (3440x1369: Performance
+/// 1720x685, Ultra Performance 1147x456). FSR's own `fsr::render_size`
+/// rounds down, which DLSS refuses (684 against 685), and its Balanced is
+/// 1/1.7 where DLSS's is 0.58.
+pub(crate) fn render_size(display: (u32, u32), quality: FsrQuality) -> (u32, u32) {
+    let scale = match quality {
+        FsrQuality::NativeAa => return display,
+        FsrQuality::Quality => 2.0 / 3.0,
+        FsrQuality::Balanced => 0.58,
+        FsrQuality::Performance => 0.5,
+        FsrQuality::UltraPerformance => 1.0 / 3.0,
+    };
+    let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+    (side(display.0), side(display.1))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DlssU {
@@ -549,6 +567,16 @@ impl Dlss {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_world_takes_the_size_ngx_asks_for() {
+        // the ranges NGX gave on an RTX 5070 at 3440x1369 (2026-11-28)
+        let display = (3440, 1369);
+        assert_eq!(render_size(display, FsrQuality::Performance), (1720, 685));
+        assert_eq!(render_size(display, FsrQuality::UltraPerformance), (1147, 456));
+        assert_eq!(render_size(display, FsrQuality::NativeAa), display);
+        assert_eq!(render_size((1, 1), FsrQuality::UltraPerformance), (1, 1));
+    }
 
     #[test]
     fn the_uniform_matches_the_shader_layout() {

@@ -7733,6 +7733,13 @@ impl Backend {
     /// window, FSR drawing it at the window's size. None for a photo drawn
     /// at its own size (at its full size) and under RLVa's reduced
     /// resolution, which must stay coarse.
+    /// EXPERIMENTAL (exp/dlss): the world takes DLSS's size: DLSS is asked
+    /// and NGX is not known to refuse it (not tried yet counts as yes).
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    fn dlss_size(&self) -> bool {
+        crate::dlss::wanted(self.settings.dlss) && !matches!(self.dlss_sdk, Some(None))
+    }
+
     fn fsr_upscale(&self) -> Option<f32> {
         match self.settings.aa {
             AntiAliasing::Fsr(q) if self.snapshot_window.is_none() && self.rlva_resolution_divisor <= 1 => Some(q.ratio()),
@@ -7856,6 +7863,13 @@ impl Backend {
         let window = (self.config.width, self.config.height);
         let forced = size.is_some();
         let size = size.unwrap_or_else(|| match self.fsr_upscale() {
+            // EXPERIMENTAL (exp/dlss): DLSS's own size for the mode, which
+            // its range must hold (Ultra Performance takes no other)
+            #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+            Some(_) if self.dlss_size() => match self.settings.aa {
+                AntiAliasing::Fsr(quality) => crate::dlss::render_size(window, quality),
+                _ => window,
+            },
             Some(ratio) => crate::fsr::render_size(window, ratio),
             None => crate::rlva::resolution::render_size(window, self.rlva_resolution_divisor, scale),
         });
