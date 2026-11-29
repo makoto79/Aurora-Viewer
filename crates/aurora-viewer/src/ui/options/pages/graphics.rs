@@ -1174,10 +1174,6 @@ fn image(cx: &mut Cx) {
             0..=100,
             "%",
         );
-        // EXPERIMENTAL (exp/dlss): only in a build with DLSS
-        if cfg!(feature = "dlss") {
-            cx.toggle(tr!("ui-options-dlss"), tr!("ui-options-dlss-help"), &field!(dlss));
-        }
     });
     cx.group(tr!("ui-options-color-and-sharpness"), |cx| {
         // "HDR and Emissive" (RenderDisableVintageMode): off, the tone

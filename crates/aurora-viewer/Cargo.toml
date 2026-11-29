@@ -198,9 +198,6 @@ futures-lite = "2.6.1"
 # The Khronos OpenXR loader built into the exe (needs CMake): the published
 # Windows viewer (release.yml); local builds load the runtime's loader.
 xr-static-loader = ["aurora-render/xr-static-loader"]
-# EXPERIMENTAL (exp/dlss branch only): NVIDIA DLSS, see aurora-render's
-# `dlss` feature
-dlss = ["aurora-render/dlss"]
 
 # libmimalloc-sys is never named in the sources: it is listed only to hold
 # the version mimalloc builds (see the comment above its line)

@@ -1795,10 +1795,6 @@ pub struct Settings {
     pub fsr_quality: u8,
     /// With FSR, its sharpening (RCAS) in percent; 0 turns it off.
     pub fsr_sharpness: u32,
-    /// EXPERIMENTAL (exp/dlss): with FSR, NVIDIA DLSS in its place in the
-    /// same quality mode, where the build, the card and the driver have it
-    /// (aurora-render dlss.rs). Off by default.
-    pub dlss: bool,
     /// World resolution as a percentage of the window; HUDs and UI stay native.
     pub render_scale_percent: u32,
     /// "Match the display": the world follows the display's logical
@@ -2960,7 +2956,6 @@ impl Default for Settings {
             blend_order: crate::graphics_presets::BLEND_ORDER_FULL,
             fsr_quality: 1,
             fsr_sharpness: 80,
-            dlss: false,
             render_scale_percent: 100,
             render_scale_auto: cfg!(target_os = "macos"),
             specular_aa: true,
@@ -4336,7 +4331,6 @@ impl Settings {
                 _ => AntiAliasing::Smaa,
             },
             fsr_sharpness: (self.fsr_sharpness > 0).then(|| self.fsr_sharpness.min(100) as f32 / 100.0),
-            dlss: self.dlss,
             tonemapper: if self.tonemapper == 1 {
                 Tonemapper::Aces
             } else {

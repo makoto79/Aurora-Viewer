@@ -32,10 +32,6 @@ intel_tex_2 = "0.5.0"
 # their own (dedicated.rs); macOS draws through Metal instead
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 ash = "0.38"
-# (feature `dlss` only) NVIDIA DLSS through wgpu's Vulkan backend: MIT OR
-# Apache-2.0 itself, but it links NVIDIA's proprietary NGX library
-dlss_wgpu = { version = "6.0.1", optional = true }
-uuid = { version = "1.27.0", optional = true }
 
 # Metal under wgpu: memory budget and size of the device (vram.rs); the
 # version and the feature wgpu-hal uses
@@ -64,11 +60,6 @@ openxr = "0.22"
 
 [features]
 xr-static-loader = ["openxr/static"]
-# EXPERIMENTAL (exp/dlss branch only): NVIDIA DLSS Super Resolution beside
-# FSR (dlss.rs). Off by default. Building it needs the DLSS SDK (`DLSS_SDK`),
-# the Vulkan SDK (`VULKAN_SDK`) and clang; running it needs NVIDIA's
-# nvngx_dlss.dll next to the exe, which is never committed nor distributed.
-dlss = ["dep:dlss_wgpu", "dep:uuid"]
 
 [dev-dependencies]
 # (`hlsl-out` and `msl-out` serve the tests that check the other writers of

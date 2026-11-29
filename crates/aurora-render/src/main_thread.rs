@@ -420,16 +420,9 @@ impl Renderer {
         };
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         #[allow(unused_mut)] // reassigned only by the Windows enumeration retries below
-        let mut instance = xr_graphics.as_ref().map_or_else(
-            || {
-                // EXPERIMENTAL (exp/dlss): NGX's instance extensions, VR off
-                #[cfg(all(feature = "dlss", not(target_os = "macos")))]
-                return crate::dlss::instance(desc());
-                #[cfg(not(all(feature = "dlss", not(target_os = "macos"))))]
-                wgpu::Instance::new(desc())
-            },
-            |g| g.instance.clone(),
-        );
+        let mut instance = xr_graphics
+            .as_ref()
+            .map_or_else(|| wgpu::Instance::new(desc()), |g| g.instance.clone());
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let _ = xr; // no VR on the other systems
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -2368,16 +2361,6 @@ fn open_device(
     // A driver that lists ray queries and does not open with them keeps its
     // card: the device is opened without, and ray tracing is not offered.
     let asked = features;
-    // EXPERIMENTAL (exp/dlss): NGX's device extensions on an NVIDIA card
-    // (VR off), the usual device everywhere else
-    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
-    let mut dlss_opened = if xr.is_none() {
-        crate::dlss::request_device(adapter, &descriptor(features))
-    } else {
-        None
-    };
-    #[cfg(not(all(feature = "dlss", not(target_os = "macos"))))]
-    let mut dlss_opened: Option<(wgpu::Device, wgpu::Queue)> = None;
     let mut request = || match pollster::block_on(adapter.request_device(&descriptor(features))) {
         Err(e) if features.contains(crate::rt_shadows::FEATURES) => {
             log::warn!("the GPU device does not open with ray queries ({e}): opened without them, no ray tracing");
@@ -2387,9 +2370,7 @@ fn open_device(
         opened => opened.map_err(|e| RenderError::Device(e.to_string())),
     };
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    let (device, queue) = if let Some(opened) = dlss_opened.take() {
-        opened
-    } else if let Some(xr) = xr {
+    let (device, queue) = if let Some(xr) = xr {
         let graphics = xr
             .open(adapter, &descriptor(asked))
             .map_err(|e| RenderError::Device(e.to_string()))?;
@@ -2399,10 +2380,7 @@ fn open_device(
         request()?
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    let (device, queue) = match dlss_opened.take() {
-        Some(opened) => opened,
-        None => request()?,
-    };
+    let (device, queue) = request()?;
     let ray_queries = ray_queries && features.contains(crate::rt_shadows::FEATURES) == asked.contains(crate::rt_shadows::FEATURES);
     Ok(OpenedDevice {
         device,
