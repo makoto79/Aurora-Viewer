@@ -1,3 +1,13 @@
+// Original copyright notices of the code this file ports or follows, from the
+// sources of this build's own Legacy Viewer fork (indra/):
+//   newview/llfloateravatarsheet.cpp, newview/llfloateravatarsheet.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+// Translated to Rust and modified by the Aurora Viewer contributors from
+// November 2026 on (dates in the Git history). LGPL 2.1 code is distributed
+// here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! A series written on its own worker thread, so the frame loop never waits
 //! on a PNG: each cut-out image laid over the backdrop colour (or kept with
 //! its alpha), written beside its final name and renamed (`snapshot::save`),

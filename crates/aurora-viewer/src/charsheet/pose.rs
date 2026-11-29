@@ -1,3 +1,13 @@
+// Original copyright notices of the code this file ports or follows, from the
+// sources of this build's own Legacy Viewer fork (indra/):
+//   newview/llavatarcapture.cpp, newview/llavatarcapture.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+// Translated to Rust and modified by the Aurora Viewer contributors from
+// November 2026 on (dates in the Git history). LGPL 2.1 code is distributed
+// here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! The capture's A-pose, local only: a pose layer the app hands the scene
 //! like the Poser's (`scene.poser`). Port of LLAvatarCapturePoseMotion (the
 //! fork's llavatarcapture.cpp, originally LGPL 2.1): every joint at its rest

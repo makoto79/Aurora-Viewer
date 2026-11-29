@@ -1,3 +1,13 @@
+// Original copyright notices of the code this file ports or follows, from the
+// sources of this build's own Legacy Viewer fork (indra/):
+//   newview/llavatarcapture.cpp, newview/llavatarcapture.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+// Translated to Rust and modified by the Aurora Viewer contributors from
+// November 2026 on (dates in the Git history). LGPL 2.1 code is distributed
+// here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! The avatar measured once from its skeleton, for the framing of every
 //! shot. Port of LLAvatarCaptureSession::measureAvatar and
 //! measureHandOrientation (indra/newview/llavatarcapture.cpp of the fork,

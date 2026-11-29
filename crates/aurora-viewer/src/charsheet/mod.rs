@@ -1,3 +1,16 @@
+// Original copyright notices of the code this file ports or follows, from the
+// sources of this build's own Legacy Viewer fork (indra/):
+//   newview/llfloateravatarsheet.cpp, newview/llfloateravatarsheet.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+//   newview/llavatarcapture.cpp, newview/llavatarcapture.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+// Translated to Rust and modified by the Aurora Viewer contributors from
+// November 2026 on (dates in the Git history). LGPL 2.1 code is distributed
+// here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! Character sheet capture: a fixed series of 20 images of one avatar (body
 //! and head turnarounds, hands, feet) on a plain or transparent background,
 //! for artists and image tools. Pure logic here (settings, measurement, shot

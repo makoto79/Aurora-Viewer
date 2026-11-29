@@ -1,3 +1,16 @@
+// Original copyright notices of the code this file ports or follows, from the
+// sources of this build's own Legacy Viewer fork (indra/):
+//   newview/llfloateravatarsheet.cpp, newview/llfloateravatarsheet.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+//   newview/llavatarcapture.cpp, newview/llavatarcapture.h
+//     Copyright (c) 2026
+//     originally LGPL 2.1
+// Translated to Rust and modified by the Aurora Viewer contributors from
+// November 2026 on (dates in the Git history). LGPL 2.1 code is distributed
+// here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! The character sheet capture in the app (the fork's LLFloaterAvatarSheet
 //! and LLAvatarCaptureSession, originally LGPL 2.1): the window's actions,
 //! the preview, the run's commands (`charsheet::run`) turned into the
