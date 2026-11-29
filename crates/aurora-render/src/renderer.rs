@@ -882,8 +882,38 @@ struct Taa {
     /// FSR 3.1 in the place of the TAA pass (`AURORA_FSR=1`, fsr.rs), with
     /// the post bind group reading its image.
     fsr: Option<(crate::fsr::Fsr, wgpu::BindGroup)>,
+    /// EXPERIMENTAL (exp/dlss): DLSS in FSR's place (dlss.rs), with the
+    /// post bind group reading its image; `fsr` is then none.
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    dlss: Option<(crate::dlss::Dlss, wgpu::BindGroup)>,
     parity: usize,
     reset: bool,
+}
+
+impl Taa {
+    /// An upscaler (FSR or DLSS) in the place of the TAA pass.
+    fn upscaler(&self) -> bool {
+        self.fsr.is_some() || self.dlss_on()
+    }
+
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    fn dlss_on(&self) -> bool {
+        self.dlss.is_some()
+    }
+
+    #[cfg(not(all(feature = "dlss", not(target_os = "macos"))))]
+    fn dlss_on(&self) -> bool {
+        false
+    }
+
+    /// The upscaler's output size, the display's.
+    fn upscaled_size(&self) -> Option<(u32, u32)> {
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        if let Some((dlss, _)) = &self.dlss {
+            return Some(dlss.display_size());
+        }
+        self.fsr.as_ref().map(|(fsr, _)| fsr.display_size())
+    }
 }
 
 /// The depth prepass's colour target this frame, when something reads the
@@ -2356,6 +2386,14 @@ pub(crate) struct Backend {
     present_modes: Vec<wgpu::PresentMode>,
     settings: RenderSettings,
     taa: Option<Taa>,
+    /// EXPERIMENTAL (exp/dlss): NGX for this device, made the first time
+    /// DLSS is asked (outer none: not tried yet; inner none: no DLSS).
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    dlss_sdk: Option<Option<std::sync::Arc<std::sync::Mutex<dlss_wgpu::DlssSdk>>>>,
+    /// EXPERIMENTAL (exp/dlss): NGX refused a frame; FSR takes DLSS's
+    /// place for the rest of the session instead of a black image.
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    dlss_refused: bool,
     /// This frame's TAA jitter in pixels, y down: where it moved the image.
     taa_jitter: glam::Vec2,
     prev_view_proj: Option<Mat4>,
@@ -5198,6 +5236,10 @@ impl Backend {
             present_modes,
             settings,
             taa: None,
+            #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+            dlss_sdk: None,
+            #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+            dlss_refused: false,
             taa_jitter: glam::Vec2::ZERO,
             prev_view_proj: None,
             prev_motion_view: None,
@@ -7679,6 +7721,10 @@ impl Backend {
 
     /// The TAA history at the current size, measured (`taa_bytes`).
     fn remake_taa(&mut self) {
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        if self.dlss_sdk.is_none() && matches!(self.settings.aa, AntiAliasing::Fsr(_)) && crate::dlss::wanted(self.settings.dlss) {
+            self.dlss_sdk = Some(crate::dlss::sdk(&self.device));
+        }
         let before = self.live_bytes();
         let taa = self.make_taa();
         self.taa_bytes = self.live_bytes().saturating_sub(before);
@@ -7693,6 +7739,16 @@ impl Backend {
     /// window, FSR drawing it at the window's size. None for a photo drawn
     /// at its own size (at its full size) and under RLVa's reduced
     /// resolution, which must stay coarse.
+    /// EXPERIMENTAL (exp/dlss): the world takes DLSS's size: DLSS is asked
+    /// and NGX is not known to refuse it (not tried yet counts as yes).
+    #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+    fn dlss_size(&self) -> bool {
+        crate::dlss::wanted(self.settings.dlss)
+            && !matches!(self.dlss_sdk, Some(None))
+            && !self.dlss_refused
+            && self.snapshot_window.is_none()
+    }
+
     fn fsr_upscale(&self) -> Option<f32> {
         match self.settings.aa {
             AntiAliasing::Fsr(q) if self.snapshot_window.is_none() && self.rlva_resolution_divisor <= 1 => Some(q.ratio()),
@@ -7816,6 +7872,13 @@ impl Backend {
         let window = (self.config.width, self.config.height);
         let forced = size.is_some();
         let size = size.unwrap_or_else(|| match self.fsr_upscale() {
+            // EXPERIMENTAL (exp/dlss): DLSS's own size for the mode, which
+            // its range must hold (Ultra Performance takes no other)
+            #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+            Some(_) if self.dlss_size() => match self.settings.aa {
+                AntiAliasing::Fsr(quality) => crate::dlss::render_size(window, quality),
+                _ => window,
+            },
             Some(ratio) => crate::fsr::render_size(window, ratio),
             None => crate::rlva::resolution::render_size(window, self.rlva_resolution_divisor, scale),
         });
@@ -8119,6 +8182,7 @@ impl Backend {
         let mut targets_dirty = pipelines_dirty
             || s.render_scale_percent != self.settings.render_scale_percent
             || fsr_ratio(s.aa) != fsr_ratio(self.settings.aa)
+            || (s.dlss != self.settings.dlss && fsr_ratio(s.aa).is_some())
             || (s.aa == AntiAliasing::Smaa) != (self.settings.aa == AntiAliasing::Smaa)
             || s.ssao.min(1) != self.settings.ssao.min(1)
             || s.ao_method != self.settings.ao_method
@@ -8183,7 +8247,7 @@ impl Backend {
         self.follow_ray_tracing();
         if matches!(s.aa, AntiAliasing::Taa | AntiAliasing::Fsr(_)) {
             // FSR in the place of the TAA pass, or the TAA pass again
-            if !taa_was || fsr_ratio(s.aa).is_some() != self.taa.as_ref().is_some_and(|t| t.fsr.is_some()) {
+            if !taa_was || fsr_ratio(s.aa).is_some() != self.taa.as_ref().is_some_and(Taa::upscaler) {
                 let device = self.device.clone();
                 let (_, refused) = crate::gpu_alloc::scoped(&device, || self.remake_taa());
                 // (refused, the next try makes every target again, the TAA
@@ -8439,14 +8503,51 @@ impl Backend {
             })
         };
         let post_bgs = [post_bg(&history[0]), post_bg(&history[1])];
+        // (the 1x1 set that frees a refused one shrinks FSR's display
+        // size part too, rebuild_targets)
+        let display = if self.fsr_upscale().is_some() && !self.targets_shrunk {
+            (self.config.width, self.config.height)
+        } else {
+            self.scene_size()
+        };
+        // EXPERIMENTAL (exp/dlss): DLSS in FSR's place when asked and NGX
+        // has it; FSR when it refuses. A photo (drawn once at its own size)
+        // keeps FSR, as before DLSS: one still frame gains nothing from a
+        // temporal upscaler, and NGX would make a feature for each photo.
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        let dlss = match (&self.dlss_sdk, self.settings.aa) {
+            (Some(Some(sdk)), AntiAliasing::Fsr(quality))
+                if with_fsr && crate::dlss::wanted(self.settings.dlss) && !self.dlss_refused && self.snapshot_window.is_none() =>
+            {
+                match crate::dlss::Dlss::new(
+                    device,
+                    &self.queue,
+                    sdk,
+                    self.scene_size(),
+                    display,
+                    quality,
+                    DEPTH_FORMAT,
+                    &crate::dlss::Inputs {
+                        color: &self.targets.color,
+                        depth: self.targets.ao_depth.as_ref().map_or(&self.targets.depth_ss, |(_, view)| view),
+                        motion: motion_read,
+                    },
+                ) {
+                    Ok(dlss) => {
+                        let bg = post_bg(dlss.output());
+                        Some((dlss, bg))
+                    }
+                    Err(e) => {
+                        log::warn!("{e}: FSR in its place");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        let with_fsr = with_fsr && dlss.is_none();
         let fsr = with_fsr.then(|| {
-            // (the 1x1 set that frees a refused one shrinks FSR's display
-            // size part too, rebuild_targets)
-            let display = if self.fsr_upscale().is_some() && !self.targets_shrunk {
-                (self.config.width, self.config.height)
-            } else {
-                self.scene_size()
-            };
             let fsr = crate::fsr::Fsr::new(
                 device,
                 self.scene_size(),
@@ -8473,6 +8574,8 @@ impl Backend {
             post_bgs,
             motion,
             fsr,
+            #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+            dlss,
             parity: 0,
             reset: true,
         }
@@ -9280,6 +9383,11 @@ impl Backend {
     }
 
     fn render_frame(&mut self, packet: FramePacket) -> FrameResult {
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        if self.dlss_refused && self.taa.as_ref().is_some_and(Taa::dlss_on) {
+            log::warn!("DLSS: turned off for this session after a refused frame, FSR in its place");
+            self.rebuild_targets();
+        }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if self.xr_world.is_none() && !self.vr.wanted() && self.vr.state() == crate::VrState::Stopping {
             self.vr.finish(false);
@@ -9649,11 +9757,7 @@ impl Backend {
         let world_size = self.scene_size();
         // the image after the anti-aliasing: FSR's output size, larger than
         // the world's when it upscales
-        let post_size = self
-            .taa
-            .as_ref()
-            .and_then(|t| t.fsr.as_ref())
-            .map_or(world_size, |(fsr, _)| fsr.display_size());
+        let post_size = self.taa.as_ref().and_then(Taa::upscaled_size).unwrap_or(world_size);
         // the user's render scale, upscaled smoothly to the window (RLVa's
         // divisor keeps nearest pixels, a photo renders at full size)
         let spatial_upscale = post_size != (self.config.width, self.config.height)
@@ -9971,9 +10075,11 @@ impl Backend {
         let mut depth_jitter = glam::Vec2::ZERO;
         let fu: &FrameParams = if let Some(taa) = &self.taa {
             // FSR's own number of phases (ffxFsr3UpscalerGetJitterOffset)
-            let period = match &taa.fsr {
-                Some(_) => u64::from(crate::fsr::jitter_phase_count(world_size.0, post_size.0)),
-                None => 16,
+            // (DLSS takes the same: 8 x (display / render)^2)
+            let period = if taa.upscaler() {
+                u64::from(crate::fsr::jitter_phase_count(world_size.0, post_size.0))
+            } else {
+                16
             };
             let i = (self.frame_index % period) + 1;
             self.taa_jitter = glam::Vec2::new(halton(i, 2), -halton(i, 3));
@@ -10124,7 +10230,7 @@ impl Backend {
         if f.photo_tile != Mat4::IDENTITY {
             main.photo = photo_part(f.photo_tile);
         }
-        if self.taa.as_ref().is_some_and(|t| t.fsr.is_some()) {
+        if self.taa.as_ref().is_some_and(Taa::upscaler) {
             main.tex_lod[0] = crate::fsr::mip_bias(world_size.0, post_size.0);
         }
         {
@@ -12074,7 +12180,7 @@ impl Backend {
             &self.pipelines.fsr_blend_normal,
             &self.targets.ao_depth,
             normals.is_some() && n_blend > 0,
-            self.taa.as_ref().is_some_and(|t| t.fsr.is_some()) && fsr_blend_motion(),
+            self.taa.as_ref().is_some_and(Taa::upscaler) && fsr_blend_motion(),
         ) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fsr blended faces motion"),
@@ -13575,7 +13681,8 @@ impl Backend {
             unjittered_vp.inverse(),
             Curvature::new(f.camera_pos, f.curvature),
         );
-        let enc_scene = std::mem::replace(
+        #[allow(unused_mut)] // DLSS records its inputs at its end (exp/dlss)
+        let mut enc_scene = std::mem::replace(
             &mut encoder,
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame post") }),
@@ -13588,7 +13695,33 @@ impl Backend {
         // the history the TAA pass wrote; read below, once the passes are
         // recorded, through a shared borrow
         let mut taa_written = None;
-        if let Some(taa) = &mut self.taa {
+        // EXPERIMENTAL (exp/dlss): DLSS's own command buffer, submitted
+        // right after the scene's encoder that holds its inputs
+        #[allow(unused_mut)]
+        let mut dlss_cmd: Option<wgpu::CommandBuffer> = None;
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        if let Some(taa) = &mut self.taa
+            && let Some((dlss, _)) = &mut taa.dlss
+        {
+            dlss_cmd = dlss.encode(
+                &self.queue,
+                &self.st_init.adapter,
+                &mut enc_scene,
+                &crate::dlss::FrameInputs {
+                    motion_reproj: main.motion_reproj,
+                    jitter: self.taa_jitter,
+                    reset: taa.reset || self.prev_view_proj.is_none(),
+                    motion_on: taa_motion_now(),
+                },
+            );
+            // (the next frame starts with FSR, render_frame)
+            self.dlss_refused |= dlss_cmd.is_none();
+            dlss.encode_after(&mut encoder);
+            taa.reset = false;
+        }
+        if let Some(taa) = &mut self.taa
+            && !taa.dlss_on()
+        {
             if let Some((fsr, _)) = &mut taa.fsr {
                 // FSR 3.1 instead of the TAA pass, from the same inputs
                 fsr.encode(
@@ -13646,7 +13779,17 @@ impl Backend {
                 taa_written = Some(w);
             }
         }
-        if let Some(taa) = &self.taa {
+        #[cfg(all(feature = "dlss", not(target_os = "macos")))]
+        if let Some((dlss, dlss_post)) = self.taa.as_ref().and_then(|t| t.dlss.as_ref()) {
+            post_bg = dlss_post;
+            post_src = dlss.output();
+            if let Some(depth) = dlss.display_depth() {
+                post_depth = depth;
+            }
+        }
+        if let Some(taa) = &self.taa
+            && !taa.dlss_on()
+        {
             if let Some((fsr, fsr_post)) = &taa.fsr {
                 post_bg = fsr_post;
                 post_src = fsr.output();
@@ -14525,7 +14668,7 @@ impl Backend {
         // frame of a second)
         let (pre, post, scene) = self.finishers.pair(enc_pre, encoder, move || enc_scene.finish());
         match (pre, post) {
-            (Some(pre), Some(post)) => extra_cmds.extend([pre, scene, post]),
+            (Some(pre), Some(post)) => extra_cmds.extend([Some(pre), Some(scene), dlss_cmd, Some(post)].into_iter().flatten()),
             _ => {
                 log::error!("render: a command encoder thread panicked");
                 let spent = Spent { writes, lists: draw_lists };

@@ -13784,6 +13784,8 @@ What the inventory must show with these scenarios:
 | `AURORA_FSR_BLEND_MOTION=0` | FSR without the depth and motion of the blended faces |
 | `AURORA_FSR_COMPOSITION=0` | FSR without its transparency and composition mask (running texture animations) |
 | `AURORA_FSR_MIP_BIAS=0` | FSR's smaller modes without the textures' mip bias |
+| `AURORA_DLSS=<0/1>` | EXPERIMENTAL (exp/dlss, `dlss` build only): `1` NVIDIA DLSS in FSR's place, `0` no NGX at all |
+| `AURORA_DLSS_JITTER=<x,y>` | EXPERIMENTAL: signs of the jitter given to DLSS (`1,1`, `-1,1`, `1,-1`, `-1,-1`) |
 | `AURORA_SSIL=1`, `0` or `alt` | GTAO's screen-space indirect light forced on or off for this launch |
 | `AURORA_SSIL_INTENSITY=<0-8>` | Strength of GTAO's indirect light for this launch |
 | `AURORA_CONTACT_SHADOWS=0`, `1`, `alt`, `prepass` or `shell` | Sun contact shadows off, on, by turns, cast by the depth prepass alone, or by thin shells |
@@ -14208,6 +14210,16 @@ What the inventory must show with these scenarios:
   (`AURORA_DEMO_CROWD=20`, `AURORA_DEMO_POS=129,134`): with `0` their
   edges smear and shimmer while they move, with the default they stay
   clean. A still scene is the same in both.
+- **`AURORA_DLSS`** (EXPERIMENTAL, the `exp/dlss` branch's build with
+  `--features aurora-viewer/dlss` only): with FSR chosen (`AURORA_AA=7`),
+  NVIDIA DLSS Super Resolution takes FSR's place in FSR's mode (`dlss.rs`;
+  native AA is DLAA), like Preferences › Graphics › FSR › "NVIDIA DLSS
+  instead". It needs an NVIDIA RTX card and NVIDIA's `nvngx_dlss.dll`
+  (the DLSS SDK's `lib/Windows_x86_64/rel/`) beside the exe, never
+  committed; without them the log says why and FSR stays. `0` keeps NGX
+  out of the instance and the device. `AURORA_DLSS_JITTER` flips the
+  signs of the jitter given to DLSS if the image shimmers or blurs where
+  FSR's stays sharp.
 - **`AURORA_FSR_*`**: AMD FSR 3.1 (`AURORA_AA=7`, `fsr.rs` and
   `shaders/fsr/`) takes TAA's place: it accumulates the jittered frames and,
   below native AA, draws the world smaller than the window and rebuilds it
