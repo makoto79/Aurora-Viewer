@@ -340,6 +340,7 @@ mod tests {
         let (inventory_udp_tx, _) = mpsc::unbounded_channel();
         let (object_cache, mut files) = ObjectCaches::new(Some(dir.clone()));
         let mut session = Session {
+            default_perms: Default::default(),
             sh: &sh,
             sock: std::sync::Arc::new(crate::circuit_socket::CircuitSocket::direct(sock)),
             login,
@@ -363,6 +364,7 @@ mod tests {
             far: FarStep::new(Instant::now()),
             refuse_neighbours: false,
             fov: DEFAULT_FOV,
+            interest_regions: Vec::new(),
             interest_list: crate::InterestListMode::Default,
             logout_started: None,
             finished: false,
