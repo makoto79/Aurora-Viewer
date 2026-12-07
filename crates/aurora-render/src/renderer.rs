@@ -72,6 +72,9 @@ const MAX_LIGHTS: usize = 64;
 /// Index in `FrameU::features` of the face-select pattern's texture slot
 /// (common.wgsl FEATURE_FACE_SELECT_SLOT).
 const FEATURE_FACE_SELECT_SLOT: usize = 2;
+/// Bit of `FrameU::features[0]`: a temporal anti-aliasing blends the frames
+/// (common.wgsl FEATURE_TEMPORAL_AA).
+pub(crate) const FEATURE_TEMPORAL_AA: u32 = 2;
 /// Tries at setting up the XR session for one VR request, and the wait
 /// between them (`render_xr`).
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -993,6 +996,10 @@ struct Taa {
     /// group reading its image; FSR stays beside it for the display depth
     /// and for the day DLSS fails.
     dlss: Option<(crate::dlss::Dlss, wgpu::BindGroup)>,
+    /// Apple MetalFX in FSR's place on macOS (`AURORA_METALFX=1`,
+    /// metalfx.rs), with the post bind group reading its image; FSR stays
+    /// beside it as for DLSS.
+    metalfx: Option<(crate::metalfx::MetalFx, wgpu::BindGroup)>,
     parity: usize,
     reset: bool,
 }
@@ -2803,6 +2810,9 @@ pub(crate) struct Backend {
     /// made at it (`dlss_after_resize`): FSR draws until then, and no
     /// remake of the targets follows a resize that stopped.
     dlss_due: std::cell::Cell<Option<Instant>>,
+    /// Apple MetalFX's scalers, made on a worker thread (metalfx.rs): FSR
+    /// draws until the one for the targets' sizes is there.
+    metalfx_maker: crate::metalfx::Maker,
     /// DLSS drew the last frame that reached the upscale, and in which
     /// mode (None: FSR or another anti-aliasing): what each frame's stats
     /// report, a skipped frame's too, so that a crash note written while
@@ -3940,8 +3950,11 @@ impl Backend {
     /// while the ground is still wet (the wetness memory fills in places new
     /// to it, where the camera goes, from it); with the shadows off too,
     /// alone in the atlas (low settings keep the rain out of the houses).
+    /// Nothing of it while the 3D drawing is paused (`scene_paused`).
     fn rain_shelter(&self, f: &FrameParams) -> bool {
-        rain_drops(f.rain, f.rain_look.quality) > 0 || !f.cutout && (self.rain_wet.active() || self.fog_shelter || f.debris.is_some())
+        !f.scene_paused
+            && (rain_drops(f.rain, f.rain_look.quality) > 0
+                || !f.cutout && (self.rain_wet.active() || self.fog_shelter || f.debris.is_some()))
     }
 
     /// How many of the frame's first lights have their projector shadows
@@ -6368,6 +6381,7 @@ impl Backend {
             },
             dlss_last: std::cell::Cell::new(None),
             dlss_due: std::cell::Cell::new(None),
+            metalfx_maker: Default::default(),
             dlss_drew: None,
             dlss_aside: None,
             fg: None,
@@ -10188,6 +10202,7 @@ impl Backend {
             || s.render_scale_percent != self.settings.render_scale_percent
             || fsr_ratio(s.aa) != fsr_ratio(self.settings.aa)
             || s.dlss != self.settings.dlss
+            || s.metalfx != self.settings.metalfx
             || (s.aa == AntiAliasing::Smaa) != (self.settings.aa == AntiAliasing::Smaa)
             // (TAA's copy of the depth for the blended faces' motion, #5681)
             || (taa_blend_motion() && (s.aa == AntiAliasing::Taa) != (self.settings.aa == AntiAliasing::Taa))
@@ -10298,6 +10313,88 @@ impl Backend {
         self.settings_applied = true;
         if model_changed && !targets_dirty && !self.taa_pending {
             self.remodel_dlss();
+        }
+    }
+
+    /// Apple MetalFX takes FSR's place once its scaler for the targets'
+    /// sizes is made (on its worker thread, `metalfx::Maker`): wanted with
+    /// FSR on a Mac, not for a snapshot's targets (FSR at its native size,
+    /// `second_view::picture_settings`), nor where DLSS draws. Built from
+    /// the scaler kept, at once, when the targets are made anew at the
+    /// same sizes.
+    fn follow_metalfx(&mut self) {
+        let Some(taa) = &self.taa else {
+            return;
+        };
+        let wanted = taa.fsr.is_some()
+            && taa.dlss.is_none()
+            && !self.targets_shrunk
+            && self.snapshot_window.is_none()
+            && crate::metalfx::wanted(self.settings.metalfx);
+        if !wanted {
+            if let Some(taa) = &mut self.taa {
+                taa.metalfx = None;
+            }
+            self.metalfx_maker.forget();
+            return;
+        }
+        // (the experimental reactive mask: a scaler made with or without
+        // it, so one made otherwise is let go when the setting changes, FSR
+        // drawing until the new one is there)
+        let reactive = crate::metalfx::reactive_wanted(self.settings.metalfx_reactive);
+        match &taa.metalfx {
+            Some((metalfx, _)) if metalfx.reads_reactive() == reactive => return,
+            Some(_) => {
+                if let Some(taa) = &mut self.taa {
+                    taa.metalfx = None;
+                }
+            }
+            None => {}
+        }
+        let (render, display) = (self.scene_size(), self.taa_display());
+        let Some(scaler) = self.metalfx_maker.scaler(&self.device, render, display, reactive) else {
+            return;
+        };
+        let Some((texture, view)) = self.targets.ao_depth.as_ref() else {
+            self.metalfx_maker.refuse(render, display, reactive);
+            return;
+        };
+        let motion = match &self.targets.gtao {
+            Some(g) => &g.normals,
+            None => match self.taa.as_ref().and_then(|t| t.motion.as_ref()) {
+                Some(m) => m,
+                None => {
+                    self.metalfx_maker.refuse(render, display, reactive);
+                    return;
+                }
+            },
+        };
+        let Some((fsr, _)) = self.taa.as_ref().and_then(|t| t.fsr.as_ref()) else {
+            return;
+        };
+        let inputs = crate::metalfx::Inputs {
+            color: &self.targets.color,
+            depth: (texture, view),
+            motion,
+            reactive: fsr.reactive(),
+        };
+        // (an out-of-memory scope of its own, as DLSS's: a refusal leaves
+        // FSR drawing)
+        let (made, refused) = crate::gpu_alloc::scoped(&self.device, || {
+            crate::metalfx::MetalFx::new(&self.device, &self.queue, &self.lost, scaler, render, display, &inputs)
+        });
+        let made = made.filter(|_| !refused);
+        if refused {
+            log::warn!("MetalFX: the video memory refused its textures: FSR draws");
+        }
+        match made {
+            Some(metalfx) => {
+                let bg = self.post_taa_group(metalfx.output());
+                if let Some(taa) = &mut self.taa {
+                    taa.metalfx = Some((metalfx, bg));
+                }
+            }
+            None => self.metalfx_maker.refuse(render, display, reactive),
         }
     }
 
@@ -10706,6 +10803,8 @@ impl Backend {
             motion,
             fsr,
             dlss,
+            // (made at the next frame, `follow_metalfx`)
+            metalfx: None,
             parity: 0,
             reset: true,
         };
@@ -11499,8 +11598,10 @@ impl Backend {
         u.sky_stars = s.stars.uniform();
         u.sky_star_pass = [0.0; 4];
         u.studio_aurora = s.studio_aurora;
-        // (common.wgsl FEATURE_NO_EMISSIVE)
-        u.features[0] = if self.settings.hdr { 0 } else { 1 };
+        // (common.wgsl FEATURE_NO_EMISSIVE, FEATURE_TEMPORAL_AA: DLSS and
+        // the other upscalers are under `Fsr`)
+        let temporal_aa = matches!(self.settings.aa, AntiAliasing::Taa | AntiAliasing::Fsr(_));
+        u.features[0] = u32::from(!self.settings.hdr) | if temporal_aa { FEATURE_TEMPORAL_AA } else { 0 };
         // Aurora Weather: the shelter map's slot + 1, 0 when it is not drawn
         // (env.wgsl `rain_shelter_on`)
         u.features[1] = self.rain_shelter_map(f).map_or(0, |(k, _)| k as u32 + 1);
@@ -12538,6 +12639,7 @@ impl Backend {
         }
         self.retry_dlss_if_asked();
         self.dlss_after_resize();
+        self.follow_metalfx();
         // the start is over: made, and its settings applied, with nothing
         // refused
         if !self.remake {
@@ -13303,9 +13405,11 @@ impl Backend {
         // its textures anew (the old ones kept if video memory refuses
         // them, tried again later) and starts its texels again from the
         // open's wetness and snow so far
+        // (the 3D drawing paused: the memory holds still, its size too, and
+        // goes on from there once it comes back, `scene_paused`)
         let busy = rain > 0.0 || snow > 0.0 || f.rain_look.snow_lying > 0.0 || self.rain_wet.origin.is_some();
         let wet_texels = (wet_extent_wanted(f.rain_look.memory_reach, busy) * RAIN_WET_TEXELS_PER_M) as u32;
-        if wet_texels != self.water_effects.rain_wet_size {
+        if wet_texels != self.water_effects.rain_wet_size && !f.scene_paused {
             let lost = self.lost.get();
             let made = extra(&mut self.oom, &self.device, lost, "weather memory, a new size", |d| {
                 crate::water_effects::wet_textures(d, wet_texels)
@@ -13325,13 +13429,17 @@ impl Backend {
         self.follow_shelter(f.camera_pos);
         self.rain_wet.snow = self.rain_wet.snow.max(f.rain_look.snow_lying.clamp(0.0, 1.0));
         self.rain_wet.keeps = !f.rain_look.fall_melts || f.rain_look.sand > 0.0;
-        self.rain_wet
-            .advance(rain, snow, f.camera_pos.truncate(), f.rain_look.ice, f.rain_look.deep_snow, extent);
+        if !f.scene_paused {
+            self.rain_wet
+                .advance(rain, snow, f.camera_pos.truncate(), f.rain_look.ice, f.rain_look.deep_snow, extent);
+        }
         // footprints while snow lies and they are wanted
         let trail_on = f.rain_look.footprints && (snow > 0.0 || self.rain_wet.snow > RAIN_WET_DRY) && !f.cutout;
         let trail_extent = f.rain_look.trail_extent.clamp(16.0, 128.0);
-        self.snow_trail
-            .advance(trail_on, snow, Vec2::from(f.rain_look.trail_centre), f.snow_fallen, trail_extent);
+        if !f.scene_paused {
+            self.snow_trail
+                .advance(trail_on, snow, Vec2::from(f.rain_look.trail_centre), f.snow_fallen, trail_extent);
+        }
         // the region's footprints, uploaded when they changed
         if let Some(prints) = f.snow_prints.as_ref().filter(|_| trail_on) {
             let stale = self.snow_trail.prints.as_ref().is_none_or(|p| p.1 != f.snow_prints_gen);
@@ -13889,7 +13997,10 @@ impl Backend {
         // ---- reflection probes: list for the shaders, face capture uniforms
         self.probes.upload(&self.queue, f.probes.enabled, &probe_list, &probe_sets);
         fold_words.probes_enabled = crate::probes::enabled_word(f.probes.enabled, probe_list.len());
-        let pipelines_settled = self.pipeline_build.is_none() && self.reload_build.is_none();
+        // (nor while the 3D drawing is paused, `scene_paused`: its switches,
+        // the shadows off among them, would compile a set no scene is drawn
+        // with)
+        let pipelines_settled = self.pipeline_build.is_none() && self.reload_build.is_none() && !f.scene_paused;
         let folded = self
             .pipelines
             .fold
@@ -14060,7 +14171,9 @@ impl Backend {
         // faint sub-pixel pattern into a visible checkerboard. DLSS has no
         // sharpening of its own any more (NVIDIA's guide 3.11 has the
         // viewer sharpen after it, with a setting): CAS does, as after TAA.
-        let dlss_on = self.taa.as_ref().and_then(|t| t.dlss.as_ref()).is_some_and(|(d, _)| d.on());
+        // MetalFX has none either.
+        let dlss_on = self.taa.as_ref().and_then(|t| t.dlss.as_ref()).is_some_and(|(d, _)| d.on())
+            || self.taa.as_ref().is_some_and(|t| t.metalfx.is_some());
         let cas = hdr && (dlss_on || !matches!(self.settings.aa, AntiAliasing::Fsr(_)));
         let (post_sharpen, mut upscale_sharpen) = crate::rlva::resolution::sharpening(f.sharpen, cas, spatial_upscale);
         let mut post = PostU {
@@ -16533,7 +16646,11 @@ impl Backend {
                 .encode(&self.device, &mut encoder, color, depth, HDR_FORMAT, samples);
         }
         let water_particles = if f.cutout { 0 } else { self.water_effects.particles };
-        let rain_drops = if f.cutout { 0 } else { rain_drops(f.rain, f.rain_look.quality) };
+        let rain_drops = if f.cutout || f.scene_paused {
+            0
+        } else {
+            rain_drops(f.rain, f.rain_look.quality)
+        };
         // the debris drawn when it moved this frame (debris.rs)
         let debris_draw = self
             .debris
@@ -16541,7 +16658,7 @@ impl Backend {
             .filter(|_| f.debris.is_some() && !f.cutout && self.rain_shelter_map(f).is_some());
         // rain prototype: the wetness memory, from the last one and the
         // shelter map, then copied where it is read
-        let rain_wet = !f.cutout && self.rain_wet.active();
+        let rain_wet = !f.cutout && !f.scene_paused && self.rain_wet.active();
         mark(&mut encoder, MARK_WEATHER_MEMORY_BEGIN);
         if rain_wet {
             {
@@ -16576,7 +16693,7 @@ impl Backend {
                 size,
             );
         }
-        if self.snow_trail.active() {
+        if self.snow_trail.active() && !f.scene_paused {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("snow footprints"),
@@ -17445,6 +17562,8 @@ impl Backend {
         // DLSS's frame: the encoder its inputs were drawn in and its own
         // commands, submitted in that order with nothing between (dlss.rs)
         let mut dlss_cmds = None;
+        // MetalFX's frame on a Mac, the same way (metalfx.rs)
+        let mut metalfx_cmds = None;
         // (what this frame's upscale picks: its stats say it, a skipped
         // frame's the last one's, set at the frame's start)
         self.dlss_drew = None;
@@ -17452,7 +17571,7 @@ impl Backend {
         if let Some(taa) = &mut self.taa {
             if let Some((fsr, _)) = &mut taa.fsr {
                 let reset = taa.reset || self.prev_view_proj.is_none();
-                let was_on = taa.dlss.as_ref().is_some_and(|(dlss, _)| dlss.on());
+                let was_on = taa.dlss.as_ref().is_some_and(|(dlss, _)| dlss.on()) || taa.metalfx.is_some();
                 let drawn = taa.dlss.as_mut().filter(|(dlss, _)| dlss.on()).and_then(|(dlss, _)| {
                     fsr.encode_depth(&self.queue, &mut encoder);
                     dlss.encode(
@@ -17490,7 +17609,43 @@ impl Backend {
                 if taa.dlss.as_ref().is_some_and(|(dlss, _)| dlss.failed()) {
                     taa.dlss = None;
                 }
-                if let Some(commands) = drawn {
+                // MetalFX where DLSS is not (never on the same device)
+                let metalfx_drawn = match (&drawn, taa.metalfx.as_mut()) {
+                    (None, Some((metalfx, _))) => {
+                        fsr.encode_depth(&self.queue, &mut encoder);
+                        if metalfx.reads_reactive() {
+                            fsr.encode_reactive(&self.queue, &mut encoder);
+                        }
+                        let frame = crate::metalfx::Frame {
+                            motion_reproj: main.motion_reproj,
+                            jitter: self.taa_jitter,
+                            // a teleport or a region move: nothing of the old place is kept
+                            reset: reset || self.motion_cut,
+                            motion_on: taa_motion_now(),
+                        };
+                        metalfx.encode(&self.device, &self.queue, &mut encoder, &frame)
+                    }
+                    _ => None,
+                };
+                // (one that could not encode is not asked again: FSR draws
+                // until the targets are made again)
+                if metalfx_drawn.is_none() {
+                    taa.metalfx = None;
+                }
+                if let Some(commands) = metalfx_drawn {
+                    let inputs = std::mem::replace(
+                        &mut encoder,
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame post") }),
+                    );
+                    metalfx_cmds = Some((inputs, commands));
+                    // the scene's alpha over MetalFX's, after its commands
+                    if let Some((metalfx, _)) = &taa.metalfx {
+                        metalfx.encode_alpha(&mut encoder);
+                        self.dlss_drew = Some(crate::DlssDrawing::MetalFx);
+                        stats.dlss_drawing = self.dlss_drew;
+                    }
+                } else if let Some(commands) = drawn {
                     let inputs = std::mem::replace(
                         &mut encoder,
                         self.device
@@ -17577,10 +17732,14 @@ impl Backend {
         }
         if let Some(taa) = &self.taa {
             if let Some((fsr, fsr_post)) = &taa.fsr {
-                match &taa.dlss {
-                    Some((dlss, dlss_post)) if dlss_cmds.is_some() => {
+                match (&taa.dlss, &taa.metalfx) {
+                    (Some((dlss, dlss_post)), _) if dlss_cmds.is_some() => {
                         post_bg = dlss_post;
                         post_src = dlss.output();
+                    }
+                    (_, Some((metalfx, metalfx_post))) if metalfx_cmds.is_some() => {
+                        post_bg = metalfx_post;
+                        post_src = metalfx.output();
                     }
                     _ => {
                         post_bg = fsr_post;
@@ -18849,6 +19008,9 @@ impl Backend {
                 if let Some((inputs, commands)) = dlss_cmds {
                     extra_cmds.extend([inputs.finish(), commands]);
                 }
+                if let Some((inputs, commands)) = metalfx_cmds {
+                    extra_cmds.extend([inputs.finish(), commands]);
+                }
                 extra_cmds.push(post);
                 extra_cmds.extend(fg_cmds);
             }
@@ -19623,6 +19785,24 @@ mod tests {
         assert!(wet.soak >= soak && wet.level >= level);
         assert_eq!(wet.step[3], wet.soak);
         assert_eq!(wet.uniform[2], 256.0);
+    }
+
+    /// The 3D drawing paused (`FrameParams::scene_paused`) does not step
+    /// the memory: the first step after the pause, however long, is a
+    /// second's at most, so the snow lying when it began is still there.
+    #[test]
+    fn a_long_pause_steps_the_weathers_memory_by_a_second_at_most() {
+        let at = Vec2::new(10.0, 20.0);
+        let mut wet = RainWet::default();
+        wet.advance(0.0, 1.0, at, false, false, 128.0);
+        wet.snow = 0.8;
+        // ten minutes paused, clear weather since: what lay melts by one
+        // second's worth (SNOW_MELT_SECS), not ten minutes' (about half)
+        // (an uptime under ten minutes keeps the last step's time instead)
+        wet.last = Instant::now().checked_sub(Duration::from_secs(600)).or(wet.last);
+        wet.advance(0.0, 0.0, at, false, false, 128.0);
+        assert!(wet.snow >= 0.8 * (-1.0 / SNOW_MELT_SECS).exp() - 1e-6, "{}", wet.snow);
+        assert!(wet.step[2] <= 1.0, "the step's time: {}", wet.step[2]);
     }
 
     /// Footprints off (the setting, or no snow lying any more): the frame
